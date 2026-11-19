@@ -20,45 +20,18 @@ import curses
 import curses.textpad
 import json
 import os
-import subprocess
 import sys
 import time
 from collections import defaultdict
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 
-# -----------------------------
-# Bootstrap boto3 if needed
-# -----------------------------
-def ensure_boto3():
-    try:
-        import boto3  # noqa: F401
-        import botocore  # noqa: F401
-        return
-    except Exception:
-        pass
-
-    print("[setup] boto3/botocore not found; attempting user-site install...", file=sys.stderr)
-    cmd = [sys.executable, "-m", "pip", "install", "--user", "boto3", "botocore"]
-    subprocess.check_call(cmd)
-    import boto3  # noqa: F401
-    import botocore  # noqa: F401
-
-
-ensure_boto3()
-
-import boto3
-from boto3.s3.transfer import TransferConfig
-from botocore import UNSIGNED
-from botocore.client import Config
-
+from ept_catalog import write_json
 
 REGION = os.environ.get("REGION", "us-west-2")
 BUCKET = os.environ.get("BUCKET", "usgs-lidar-public")
 OUT_BASE = os.environ.get("OUT_BASE", "./USGS_3DEP_EPT")
-CACHE_DIR = Path(os.environ.get("CACHE_DIR", str(Path(OUT_BASE) / ".cache"))).expanduser()
 INDEX_PATH = Path(os.environ.get("INDEX_PATH", str(Path(OUT_BASE) / "index.json"))).expanduser()
 
 STATE_CODES = set("""
@@ -124,21 +97,14 @@ def truncate(s: str, width: int) -> str:
     return s[: max(0, width - 1)] + "…"
 
 
-@dataclass
-class PrefixRecord:
-    prefix: str
-    state: str = ""
-    us_census_region: str = ""
-    children: List[str] = field(default_factory=list)
-
-
 class S3Index:
-    def __init__(self, bucket: str, region: str, cache_dir: Path, index_path: Path):
+    def __init__(self, bucket: str, region: str, index_path: Path):
+        import boto3
+        from botocore import UNSIGNED
+        from botocore.client import Config
         self.bucket = bucket
         self.region = region
-        self.cache_dir = cache_dir
         self.index_path = index_path
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.s3 = boto3.client(
             "s3",
             region_name=region,
@@ -148,9 +114,6 @@ class S3Index:
         self.children_map: Dict[str, List[str]] = {}
         self.generated_at = ""
         self.size_cache: Dict[str, Dict[str, int]] = {}
-
-    def verify_access(self):
-        self.s3.list_objects_v2(Bucket=self.bucket, MaxKeys=1)
 
     def list_common_prefixes(self, prefix: str = "") -> List[str]:
         paginator = self.s3.get_paginator("list_objects_v2")
@@ -163,7 +126,6 @@ class S3Index:
         return sorted(set(found))
 
     def build_top_index(self):
-        self.verify_access()
         self.top_prefixes = self.list_common_prefixes("")
         self.generated_at = now_iso()
         self.save()
@@ -206,6 +168,7 @@ class S3Index:
             "generated_at": self.generated_at or now_iso(),
             "levels_indexed": 2 if self.children_map else 1,
             "top_level_count": len(self.top_prefixes),
+            "children_indexed": sorted(self.children_map),
             "prefixes": prefixes,
             "by_state": {k: sorted(v) for k, v in sorted(by_state.items())},
             "by_us_census_region": {k: sorted(v) for k, v in sorted(by_region.items())},
@@ -218,15 +181,18 @@ class S3Index:
         }
 
     def save(self):
-        self.index_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.index_path.open("w", encoding="utf-8") as f:
-            json.dump(self.export_document(), f, indent=2)
+        write_json(self.index_path, self.export_document())
 
     def load(self) -> bool:
         if not self.index_path.exists():
             return False
-        with self.index_path.open("r", encoding="utf-8") as f:
-            doc = json.load(f)
+        try:
+            with self.index_path.open("r", encoding="utf-8") as f:
+                doc = json.load(f)
+        except (OSError, ValueError):
+            return False
+        if not isinstance(doc, dict):
+            return False
         src = doc.get("source", {})
         if src.get("bucket") and src.get("bucket") != self.bucket:
             return False
@@ -241,7 +207,7 @@ class S3Index:
                 continue
             self.top_prefixes.append(p)
             children = rec.get("children", []) or []
-            if children:
+            if children or p in doc.get("children_indexed", []):
                 self.children_map[p] = children
         self.top_prefixes = sorted(set(self.top_prefixes))
         self.size_cache = doc.get("size_cache", {}) or {}
@@ -279,13 +245,15 @@ class S3Index:
         return total_bytes, total_objects
 
     def download_prefix(self, prefix: str, dest_root: Path, progress=None) -> Tuple[int, int, int]:
+        from boto3.s3.transfer import TransferConfig
+
+        dest_root = dest_root.resolve()
         dest_root.mkdir(parents=True, exist_ok=True)
         paginator = self.s3.get_paginator("list_objects_v2")
         transfer_cfg = TransferConfig(
             multipart_threshold=64 * 1024 * 1024,
             multipart_chunksize=16 * 1024 * 1024,
-            max_concurrency=8,
-            use_threads=True,
+            use_threads=False,
         )
 
         downloaded = 0
@@ -299,7 +267,9 @@ class S3Index:
                     continue
                 size = int(obj.get("Size", 0))
                 rel = key[len(prefix):] if key.startswith(prefix) else key
-                out_path = dest_root / rel
+                out_path = (dest_root / rel).resolve()
+                if out_path == dest_root or not out_path.is_relative_to(dest_root):
+                    raise ValueError(f"Object key escapes download directory: {key!r}")
                 out_path.parent.mkdir(parents=True, exist_ok=True)
 
                 if out_path.exists() and out_path.stat().st_size == size:
@@ -797,11 +767,14 @@ def main():
     out_base = Path(OUT_BASE).expanduser()
     out_base.mkdir(parents=True, exist_ok=True)
 
-    index = S3Index(BUCKET, REGION, CACHE_DIR, INDEX_PATH)
     try:
+        index = S3Index(BUCKET, REGION, INDEX_PATH)
         loaded = index.load()
         if not loaded or not index.top_prefixes:
             index.build_top_index()
+    except ImportError:
+        print("Install the TUI dependency with python -m pip install -r requirements.txt.", file=sys.stderr)
+        sys.exit(1)
     except Exception as e:
         print(f"[error] failed to initialize index: {e}", file=sys.stderr)
         sys.exit(1)
